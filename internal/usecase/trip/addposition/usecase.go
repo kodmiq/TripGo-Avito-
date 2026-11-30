@@ -8,7 +8,6 @@ import (
 	"github.com/kodmiq/TripGo-Avito-/internal/model"
 )
 
-// Usecase сохраняет координату активной поездки.
 type Usecase struct {
 	tx        txManager
 	positions positionRepository
@@ -21,7 +20,6 @@ func New(tx txManager, positions positionRepository, clock clock, log *slog.Logg
 	return &Usecase{tx: tx, positions: positions, clock: clock, log: log, metrics: metrics}
 }
 
-// Add проверяет координату и в одной транзакции пишет точку и last_position_at.
 func (u *Usecase) Add(ctx context.Context, in model.NewPosition) (model.Position, error) {
 	if err := domain.ValidatePosition(in.Latitude, in.Longitude, in.RecordedAt, u.clock.Now()); err != nil {
 		return model.Position{}, err

@@ -12,7 +12,6 @@ import (
 	"github.com/kodmiq/TripGo-Avito-/internal/model"
 )
 
-// silentSinceExpr совпадает с выражением индекса trips_active_silent_since_idx.
 const silentSinceExpr = "COALESCE(last_position_at, started_at)"
 
 // ListStale отдаёт активные поездки, которые молчат дольше staleAfter.

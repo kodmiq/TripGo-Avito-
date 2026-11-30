@@ -124,6 +124,26 @@ func TestPoolUsesFixedWorkersAndSurvivesPushError(t *testing.T) {
 	}
 }
 
+func TestWorkerContinuesAfterPanic(t *testing.T) {
+	push := &panicOncePush{entered: make(chan struct{}, 2)}
+	pool := testPool(t, Config{Workers: 1, QueueSize: 4}, &scriptLister{}, &recordMetrics{}, push)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	pool.Start(ctx)
+
+	pool.queue.Push(task{tripID: uuid.New(), driverID: uuid.New(), silentSince: time.Now()})
+	pool.queue.Push(task{tripID: uuid.New(), driverID: uuid.New(), silentSince: time.Now()})
+	<-push.entered
+	<-push.entered
+
+	if err := pool.Shutdown(context.Background()); err != nil {
+		t.Fatalf("Shutdown() = %v", err)
+	}
+	if push.calls.Load() != 2 {
+		t.Fatalf("calls = %d, second task was lost", push.calls.Load())
+	}
+}
+
 func TestTicksDoNotOverlap(t *testing.T) {
 	ticks := make(chan time.Time, 1)
 	lister := &blockingLister{entered: make(chan struct{}), release: make(chan struct{})}
@@ -318,6 +338,20 @@ func (b *blockingLister) ListStale(ctx context.Context, _ time.Time, _ time.Dura
 		b.inflight.Add(-1)
 		return nil, ctx.Err()
 	}
+}
+
+type panicOncePush struct {
+	calls   atomic.Int32
+	entered chan struct{}
+}
+
+func (p *panicOncePush) RequestPosition(context.Context, uuid.UUID, uuid.UUID) error {
+	if p.calls.Add(1) == 1 {
+		p.entered <- struct{}{}
+		panic("push blew up")
+	}
+	p.entered <- struct{}{}
+	return nil
 }
 
 type okPush struct{}

@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"log/slog"
+	"runtime/debug"
 	"sync"
 	"time"
 
@@ -250,7 +251,7 @@ func (p *Pool) work() {
 		}
 		item, ok := p.queue.pop()
 		if ok {
-			p.handle(item)
+			p.guard(item)
 			continue
 		}
 		if p.queue.closedLocked() {
@@ -258,6 +259,23 @@ func (p *Pool) work() {
 		}
 		p.queue.wait(p.hardCtx)
 	}
+}
+
+// guard не даёт панике одной задачи убить процесс: горутина воркера общая,
+// а в очереди в этот момент ещё лежат чужие поездки.
+func (p *Pool) guard(item task) {
+	defer func() {
+		rec := recover()
+		if rec == nil {
+			return
+		}
+		p.log.Error("position task panic",
+			"trip_id", item.tripID.String(),
+			"err", fmt.Sprint(rec),
+			"stack", string(debug.Stack()),
+		)
+	}()
+	p.handle(item)
 }
 
 func (q *taskQueue) closedLocked() bool {
