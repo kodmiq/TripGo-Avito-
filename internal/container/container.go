@@ -26,6 +26,7 @@ import (
 	httpfinish "github.com/kodmiq/TripGo-Avito-/internal/http/trip/finish"
 	httpget "github.com/kodmiq/TripGo-Avito-/internal/http/trip/get"
 	httplist "github.com/kodmiq/TripGo-Avito-/internal/http/trip/listpositions"
+	"github.com/kodmiq/TripGo-Avito-/internal/infra/kafka"
 	"github.com/kodmiq/TripGo-Avito-/internal/infra/postgres"
 	"github.com/kodmiq/TripGo-Avito-/internal/infra/postgres/transaction"
 	"github.com/kodmiq/TripGo-Avito-/internal/infra/telemetry"
@@ -149,9 +150,22 @@ func wire(cfg config.Config, tel telemetry.Providers, pool *pgxpool.Pool) (*App,
 		return nil, err
 	}
 
+	publisher, err := kafka.Dial(kafka.Config{
+		Brokers: kafka.Brokers(cfg.BrokerBrokers),
+		Topic:   cfg.TripEventsTopic,
+		Timeout: cfg.BrokerTimeout,
+	}, log, tel.Tracer.Tracer("trip-service"), tel.Messaging)
+	if err != nil {
+		_ = pushClient.Close()
+		return nil, err
+	}
+
 	createTrip := createuc.New(tx, trips, history, keys, cfg.IdempotencyTTL, clock, systemIDs{}, log, tel.Trips)
 	getTrip := getuc.New(trips)
-	finishTrip := finishuc.New(tx, trips, history, clock, log, tel.Trips)
+	finishTrip := kafka.FinishWithEvent(
+		finishuc.New(tx, trips, history, clock, log, tel.Trips),
+		publisher.PublishCompleted,
+	)
 	addPosition := adduc.New(tx, points, clock, log, tel.Positions)
 	listPositions := listuc.New(trips, points)
 
@@ -167,6 +181,7 @@ func wire(cfg config.Config, tel telemetry.Providers, pool *pgxpool.Pool) (*App,
 		meter,
 	)
 	if err != nil {
+		publisher.Close()
 		_ = pushClient.Close()
 		return nil, err
 	}
@@ -185,6 +200,7 @@ func wire(cfg config.Config, tel telemetry.Providers, pool *pgxpool.Pool) (*App,
 	)
 	if err != nil {
 		_ = grpcServer.GracefulStop(context.Background())
+		publisher.Close()
 		_ = pushClient.Close()
 		return nil, err
 	}
@@ -203,6 +219,7 @@ func wire(cfg config.Config, tel telemetry.Providers, pool *pgxpool.Pool) (*App,
 		},
 		stopBackground: poller.Shutdown,
 		close: func(ctx context.Context) {
+			publisher.Close()
 			_ = pushClient.Close()
 			if err := tel.Shutdown(ctx); err != nil {
 				log.ErrorContext(ctx, "telemetry shutdown", "err", err)
