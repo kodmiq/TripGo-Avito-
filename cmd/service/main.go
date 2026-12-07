@@ -36,10 +36,14 @@ func run() error {
 		return err
 	}
 
-	errCh := make(chan error, 1)
+	errCh := make(chan error, 2)
 	go func() {
 		app.Logger.Info("http server started", "addr", cfg.HTTPAddr)
 		errCh <- app.Server.ListenAndServe()
+	}()
+	go func() {
+		app.Logger.Info("grpc server started", "addr", cfg.GRPCAddr)
+		errCh <- app.GRPC.Serve()
 	}()
 
 	signalCtx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
@@ -55,16 +59,18 @@ func run() error {
 		app.Logger.Info("shutdown signal received")
 	}
 
-	// Один бюджет на всю остановку, порядок фиксирован:
-	// 1. HTTP перестаёт принимать новое и дожидается текущих запросов.
-	// 2–3. StopBackground гасит сканер, затем воркеры дорабатывают очередь.
-	// 4. Close закрывает клиент Push Service, сбрасывает телеметрию и пул БД.
 	shutdownCtx, cancel := context.WithTimeout(context.Background(), cfg.ShutdownTimeout)
 	defer cancel()
 	if err := app.Server.Shutdown(shutdownCtx); err != nil {
 		app.Logger.Error("shutdown budget exceeded", "timeout", cfg.ShutdownTimeout.String(), "err", err)
 		if serveErr == nil {
 			serveErr = fmt.Errorf("shutdown budget of %s exceeded: %w", cfg.ShutdownTimeout, err)
+		}
+	}
+	if err := app.GRPC.GracefulStop(shutdownCtx); err != nil {
+		app.Logger.Error("grpc shutdown", "err", err)
+		if serveErr == nil {
+			serveErr = err
 		}
 	}
 	if err := app.StopBackground(shutdownCtx); err != nil {

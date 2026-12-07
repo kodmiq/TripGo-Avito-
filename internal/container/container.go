@@ -12,6 +12,12 @@ import (
 
 	"github.com/kodmiq/TripGo-Avito-/internal/config"
 	"github.com/kodmiq/TripGo-Avito-/internal/gateway/push"
+	grpcsrv "github.com/kodmiq/TripGo-Avito-/internal/grpc/server"
+	grpcadd "github.com/kodmiq/TripGo-Avito-/internal/grpc/trip/addposition"
+	grpccreate "github.com/kodmiq/TripGo-Avito-/internal/grpc/trip/create"
+	grpcfinish "github.com/kodmiq/TripGo-Avito-/internal/grpc/trip/finish"
+	grpcget "github.com/kodmiq/TripGo-Avito-/internal/grpc/trip/get"
+	grpclist "github.com/kodmiq/TripGo-Avito-/internal/grpc/trip/listpositions"
 	"github.com/kodmiq/TripGo-Avito-/internal/http/health"
 	"github.com/kodmiq/TripGo-Avito-/internal/http/ready"
 	"github.com/kodmiq/TripGo-Avito-/internal/http/server"
@@ -38,6 +44,7 @@ import (
 // останавливает фон, потом вызывает Close.
 type App struct {
 	Server         *http.Server
+	GRPC           *grpcsrv.Server
 	Logger         *slog.Logger
 	once           sync.Once
 	close          func(context.Context)
@@ -148,6 +155,22 @@ func wire(cfg config.Config, tel telemetry.Providers, pool *pgxpool.Pool) (*App,
 	addPosition := adduc.New(tx, points, clock, log, tel.Positions)
 	listPositions := listuc.New(trips, points)
 
+	grpcServer, err := grpcsrv.New(
+		cfg.GRPCAddr,
+		grpccreate.New(createTrip, log),
+		grpcget.New(getTrip, log),
+		grpcfinish.New(finishTrip, log),
+		grpcadd.New(addPosition, poller, log),
+		grpclist.New(listPositions, log),
+		log,
+		tel.Tracer,
+		meter,
+	)
+	if err != nil {
+		pushClient.Close()
+		return nil, err
+	}
+
 	handler, err := server.New(
 		httpcreate.New(createTrip, log),
 		httpget.New(getTrip, log),
@@ -161,6 +184,7 @@ func wire(cfg config.Config, tel telemetry.Providers, pool *pgxpool.Pool) (*App,
 		meter,
 	)
 	if err != nil {
+		_ = grpcServer.GracefulStop(context.Background())
 		pushClient.Close()
 		return nil, err
 	}
@@ -168,6 +192,7 @@ func wire(cfg config.Config, tel telemetry.Providers, pool *pgxpool.Pool) (*App,
 
 	return &App{
 		Logger: log,
+		GRPC:   grpcServer,
 		Server: &http.Server{
 			Addr:              cfg.HTTPAddr,
 			Handler:           handler,
