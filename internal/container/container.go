@@ -121,7 +121,7 @@ func wire(cfg config.Config, tel telemetry.Providers, pool *pgxpool.Pool) (*App,
 		return nil, err
 	}
 
-	pushClient, err := push.New(cfg.PushHTTPURL, cfg.PushRequestTimeout, tel.Tracer.Tracer("trip-service"))
+	pushClient, err := push.New(cfg.PushGRPCAddr, cfg.PushRequestTimeout, tel.Tracer, meter)
 	if err != nil {
 		return nil, err
 	}
@@ -141,11 +141,11 @@ func wire(cfg config.Config, tel telemetry.Providers, pool *pgxpool.Pool) (*App,
 		Now:     clock.Now,
 	})
 	if err != nil {
-		pushClient.Close()
+		_ = pushClient.Close()
 		return nil, err
 	}
 	if err := telemetry.WatchPositionPool(meter, poller.QueueSize, poller.ActiveWorkers); err != nil {
-		pushClient.Close()
+		_ = pushClient.Close()
 		return nil, err
 	}
 
@@ -167,7 +167,7 @@ func wire(cfg config.Config, tel telemetry.Providers, pool *pgxpool.Pool) (*App,
 		meter,
 	)
 	if err != nil {
-		pushClient.Close()
+		_ = pushClient.Close()
 		return nil, err
 	}
 
@@ -185,7 +185,7 @@ func wire(cfg config.Config, tel telemetry.Providers, pool *pgxpool.Pool) (*App,
 	)
 	if err != nil {
 		_ = grpcServer.GracefulStop(context.Background())
-		pushClient.Close()
+		_ = pushClient.Close()
 		return nil, err
 	}
 	poller.Start(context.Background())
@@ -203,7 +203,7 @@ func wire(cfg config.Config, tel telemetry.Providers, pool *pgxpool.Pool) (*App,
 		},
 		stopBackground: poller.Shutdown,
 		close: func(ctx context.Context) {
-			pushClient.Close()
+			_ = pushClient.Close()
 			if err := tel.Shutdown(ctx); err != nil {
 				log.ErrorContext(ctx, "telemetry shutdown", "err", err)
 			}

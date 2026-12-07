@@ -40,7 +40,6 @@ type Config struct {
 	PositionWorkers       int
 	PositionQueueSize     int
 	PositionScanBatchSize int
-	PushHTTPURL           string
 	PushGRPCAddr          string
 	PushRequestTimeout    time.Duration
 
@@ -72,114 +71,149 @@ func LoadDotEnv() error {
 // и нулевой таймаут — ошибка старта, а не молчаливое значение по умолчанию.
 func Parse() (Config, error) {
 	var cfg Config
-	var err error
-
-	if cfg.HTTPAddr, err = required("HTTP_ADDR"); err != nil {
+	if err := parseServer(&cfg); err != nil {
 		return Config{}, err
 	}
-	if cfg.LogLevel, err = logLevel("LOG_LEVEL"); err != nil {
+	if err := parseDatabase(&cfg); err != nil {
 		return Config{}, err
 	}
-	if cfg.ShutdownTimeout, err = duration("SHUTDOWN_TIMEOUT"); err != nil {
+	if err := parseTelemetry(&cfg); err != nil {
 		return Config{}, err
 	}
-	if cfg.HTTPReadTimeout, err = duration("HTTP_READ_TIMEOUT"); err != nil {
+	if err := parsePositions(&cfg); err != nil {
 		return Config{}, err
 	}
-	if cfg.HTTPReadHeaderTimeout, err = duration("HTTP_READ_HEADER_TIMEOUT"); err != nil {
-		return Config{}, err
-	}
-	if cfg.HTTPWriteTimeout, err = duration("HTTP_WRITE_TIMEOUT"); err != nil {
-		return Config{}, err
-	}
-	if cfg.HTTPIdleTimeout, err = duration("HTTP_IDLE_TIMEOUT"); err != nil {
-		return Config{}, err
-	}
-	if cfg.DatabaseURL, err = required("DATABASE_URL"); err != nil {
-		return Config{}, err
-	}
-	if cfg.DatabaseMaxConns, err = positiveInt32("DATABASE_MAX_CONNS"); err != nil {
-		return Config{}, err
-	}
-	if cfg.DatabaseMinConns, err = nonNegativeInt32("DATABASE_MIN_CONNS"); err != nil {
-		return Config{}, err
-	}
-	if cfg.DatabaseMinConns > cfg.DatabaseMaxConns {
-		return Config{}, fmt.Errorf("DATABASE_MIN_CONNS must not exceed DATABASE_MAX_CONNS")
-	}
-	if cfg.DatabaseMaxConnLifetime, err = duration("DATABASE_MAX_CONN_LIFETIME"); err != nil {
-		return Config{}, err
-	}
-	if cfg.DatabaseConnectTimeout, err = duration("DATABASE_CONNECT_TIMEOUT"); err != nil {
-		return Config{}, err
-	}
-	if cfg.DatabaseQueryTimeout, err = duration("DATABASE_QUERY_TIMEOUT"); err != nil {
-		return Config{}, err
-	}
-	if cfg.IdempotencyTTL, err = duration("IDEMPOTENCY_TTL"); err != nil {
-		return Config{}, err
-	}
-	if cfg.OTELServiceName, err = required("OTEL_SERVICE_NAME"); err != nil {
-		return Config{}, err
-	}
-	if cfg.OTELEndpoint, err = required("OTEL_EXPORTER_OTLP_ENDPOINT"); err != nil {
-		return Config{}, err
-	}
-	if cfg.OTELProtocol, err = required("OTEL_EXPORTER_OTLP_PROTOCOL"); err != nil {
-		return Config{}, err
-	}
-	if cfg.OTELResourceAttributes, err = required("OTEL_RESOURCE_ATTRIBUTES"); err != nil {
-		return Config{}, err
-	}
-	if cfg.OTELTracesSampler, err = required("OTEL_TRACES_SAMPLER"); err != nil {
-		return Config{}, err
-	}
-	if cfg.PositionCheckInterval, err = duration("POSITION_CHECK_INTERVAL"); err != nil {
-		return Config{}, err
-	}
-	if cfg.PositionStaleAfter, err = duration("POSITION_STALE_AFTER"); err != nil {
-		return Config{}, err
-	}
-	if cfg.PositionWorkers, err = positiveInt("POSITION_WORKERS"); err != nil {
-		return Config{}, err
-	}
-	if cfg.PositionQueueSize, err = positiveInt("POSITION_QUEUE_SIZE"); err != nil {
-		return Config{}, err
-	}
-	if cfg.PositionScanBatchSize, err = positiveInt("POSITION_SCAN_BATCH_SIZE"); err != nil {
-		return Config{}, err
-	}
-	if cfg.PushHTTPURL, err = required("PUSH_HTTP_URL"); err != nil {
-		return Config{}, err
-	}
-	if cfg.PushGRPCAddr, err = required("PUSH_GRPC_ADDR"); err != nil {
-		return Config{}, err
-	}
-	if cfg.PushRequestTimeout, err = duration("PUSH_REQUEST_TIMEOUT"); err != nil {
-		return Config{}, err
-	}
-	if cfg.GRPCAddr, err = required("GRPC_ADDR"); err != nil {
-		return Config{}, err
-	}
-	if cfg.BrokerBrokers, err = required("BROKER_BROKERS"); err != nil {
-		return Config{}, err
-	}
-	if cfg.BrokerTimeout, err = duration("BROKER_TIMEOUT"); err != nil {
-		return Config{}, err
-	}
-	if cfg.TripEventsTopic, err = required("TRIP_EVENTS_TOPIC"); err != nil {
-		return Config{}, err
-	}
-	if cfg.TripCommandsTopic, err = required("TRIP_COMMANDS_TOPIC"); err != nil {
-		return Config{}, err
-	}
-	if cfg.TripCommandsDLQTopic, err = required("TRIP_COMMANDS_DLQ_TOPIC"); err != nil {
-		return Config{}, err
-	}
-	if cfg.ConsumerGroup, err = required("CONSUMER_GROUP"); err != nil {
+	if err := parseBroker(&cfg); err != nil {
 		return Config{}, err
 	}
 	return cfg, nil
+}
+
+func parseServer(cfg *Config) error {
+	var err error
+	if cfg.HTTPAddr, err = required("HTTP_ADDR"); err != nil {
+		return err
+	}
+	if cfg.LogLevel, err = logLevel("LOG_LEVEL"); err != nil {
+		return err
+	}
+	if cfg.ShutdownTimeout, err = duration("SHUTDOWN_TIMEOUT"); err != nil {
+		return err
+	}
+	if cfg.HTTPReadTimeout, err = duration("HTTP_READ_TIMEOUT"); err != nil {
+		return err
+	}
+	if cfg.HTTPReadHeaderTimeout, err = duration("HTTP_READ_HEADER_TIMEOUT"); err != nil {
+		return err
+	}
+	if cfg.HTTPWriteTimeout, err = duration("HTTP_WRITE_TIMEOUT"); err != nil {
+		return err
+	}
+	if cfg.HTTPIdleTimeout, err = duration("HTTP_IDLE_TIMEOUT"); err != nil {
+		return err
+	}
+	if cfg.GRPCAddr, err = required("GRPC_ADDR"); err != nil {
+		return err
+	}
+	return nil
+}
+
+func parseDatabase(cfg *Config) error {
+	var err error
+	if cfg.DatabaseURL, err = required("DATABASE_URL"); err != nil {
+		return err
+	}
+	if cfg.DatabaseMaxConns, err = positiveInt32("DATABASE_MAX_CONNS"); err != nil {
+		return err
+	}
+	if cfg.DatabaseMinConns, err = nonNegativeInt32("DATABASE_MIN_CONNS"); err != nil {
+		return err
+	}
+	if cfg.DatabaseMinConns > cfg.DatabaseMaxConns {
+		return fmt.Errorf("DATABASE_MIN_CONNS must not exceed DATABASE_MAX_CONNS")
+	}
+	if cfg.DatabaseMaxConnLifetime, err = duration("DATABASE_MAX_CONN_LIFETIME"); err != nil {
+		return err
+	}
+	if cfg.DatabaseConnectTimeout, err = duration("DATABASE_CONNECT_TIMEOUT"); err != nil {
+		return err
+	}
+	if cfg.DatabaseQueryTimeout, err = duration("DATABASE_QUERY_TIMEOUT"); err != nil {
+		return err
+	}
+	if cfg.IdempotencyTTL, err = duration("IDEMPOTENCY_TTL"); err != nil {
+		return err
+	}
+	return nil
+}
+
+func parseTelemetry(cfg *Config) error {
+	var err error
+	if cfg.OTELServiceName, err = required("OTEL_SERVICE_NAME"); err != nil {
+		return err
+	}
+	if cfg.OTELEndpoint, err = required("OTEL_EXPORTER_OTLP_ENDPOINT"); err != nil {
+		return err
+	}
+	if cfg.OTELProtocol, err = required("OTEL_EXPORTER_OTLP_PROTOCOL"); err != nil {
+		return err
+	}
+	if cfg.OTELResourceAttributes, err = required("OTEL_RESOURCE_ATTRIBUTES"); err != nil {
+		return err
+	}
+	if cfg.OTELTracesSampler, err = required("OTEL_TRACES_SAMPLER"); err != nil {
+		return err
+	}
+	return nil
+}
+
+func parsePositions(cfg *Config) error {
+	var err error
+	if cfg.PositionCheckInterval, err = duration("POSITION_CHECK_INTERVAL"); err != nil {
+		return err
+	}
+	if cfg.PositionStaleAfter, err = duration("POSITION_STALE_AFTER"); err != nil {
+		return err
+	}
+	if cfg.PositionWorkers, err = positiveInt("POSITION_WORKERS"); err != nil {
+		return err
+	}
+	if cfg.PositionQueueSize, err = positiveInt("POSITION_QUEUE_SIZE"); err != nil {
+		return err
+	}
+	if cfg.PositionScanBatchSize, err = positiveInt("POSITION_SCAN_BATCH_SIZE"); err != nil {
+		return err
+	}
+	if cfg.PushGRPCAddr, err = required("PUSH_GRPC_ADDR"); err != nil {
+		return err
+	}
+	if cfg.PushRequestTimeout, err = duration("PUSH_REQUEST_TIMEOUT"); err != nil {
+		return err
+	}
+	return nil
+}
+
+func parseBroker(cfg *Config) error {
+	var err error
+	if cfg.BrokerBrokers, err = required("BROKER_BROKERS"); err != nil {
+		return err
+	}
+	if cfg.BrokerTimeout, err = duration("BROKER_TIMEOUT"); err != nil {
+		return err
+	}
+	if cfg.TripEventsTopic, err = required("TRIP_EVENTS_TOPIC"); err != nil {
+		return err
+	}
+	if cfg.TripCommandsTopic, err = required("TRIP_COMMANDS_TOPIC"); err != nil {
+		return err
+	}
+	if cfg.TripCommandsDLQTopic, err = required("TRIP_COMMANDS_DLQ_TOPIC"); err != nil {
+		return err
+	}
+	if cfg.ConsumerGroup, err = required("CONSUMER_GROUP"); err != nil {
+		return err
+	}
+	return nil
 }
 
 func required(key string) (string, error) {
