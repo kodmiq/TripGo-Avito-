@@ -11,6 +11,7 @@ import (
 	"github.com/jackc/pgx/v5/pgxpool"
 
 	"github.com/kodmiq/TripGo-Avito-/internal/config"
+	"github.com/kodmiq/TripGo-Avito-/internal/consumer/tripcommands"
 	"github.com/kodmiq/TripGo-Avito-/internal/gateway/push"
 	grpcsrv "github.com/kodmiq/TripGo-Avito-/internal/grpc/server"
 	grpcadd "github.com/kodmiq/TripGo-Avito-/internal/grpc/trip/addposition"
@@ -30,6 +31,7 @@ import (
 	"github.com/kodmiq/TripGo-Avito-/internal/infra/postgres"
 	"github.com/kodmiq/TripGo-Avito-/internal/infra/postgres/transaction"
 	"github.com/kodmiq/TripGo-Avito-/internal/infra/telemetry"
+	"github.com/kodmiq/TripGo-Avito-/internal/repository/command"
 	"github.com/kodmiq/TripGo-Avito-/internal/repository/idempotency"
 	"github.com/kodmiq/TripGo-Avito-/internal/repository/position"
 	"github.com/kodmiq/TripGo-Avito-/internal/repository/trip"
@@ -150,12 +152,31 @@ func wire(cfg config.Config, tel telemetry.Providers, pool *pgxpool.Pool) (*App,
 		return nil, err
 	}
 
+	brokers := kafka.Brokers(cfg.BrokerBrokers)
 	publisher, err := kafka.Dial(kafka.Config{
-		Brokers: kafka.Brokers(cfg.BrokerBrokers),
+		Brokers: brokers,
 		Topic:   cfg.TripEventsTopic,
 		Timeout: cfg.BrokerTimeout,
 	}, log, tel.Tracer.Tracer("trip-service"), tel.Messaging)
 	if err != nil {
+		_ = pushClient.Close()
+		return nil, err
+	}
+	group, err := kafka.DialGroup(kafka.GroupConfig{
+		Brokers:  brokers,
+		Topic:    cfg.TripCommandsTopic,
+		DLQTopic: cfg.TripCommandsDLQTopic,
+		Group:    cfg.ConsumerGroup,
+		Timeout:  cfg.BrokerTimeout,
+	}, log)
+	if err != nil {
+		publisher.Close()
+		_ = pushClient.Close()
+		return nil, err
+	}
+	if err := telemetry.WatchConsumerLag(meter, log, group.Lag); err != nil {
+		group.Close()
+		publisher.Close()
 		_ = pushClient.Close()
 		return nil, err
 	}
@@ -168,6 +189,15 @@ func wire(cfg config.Config, tel telemetry.Providers, pool *pgxpool.Pool) (*App,
 	)
 	addPosition := adduc.New(tx, points, clock, log, tel.Positions)
 	listPositions := listuc.New(trips, points)
+	commands := tripcommands.New(
+		tripcommands.Config{Pause: cfg.BrokerTimeout},
+		group,
+		group,
+		tripcommands.NewHandler(tx, command.New(pool, cfg.DatabaseQueryTimeout), createTrip),
+		tel.Messaging,
+		log,
+		tel.Tracer.Tracer("trip-service"),
+	)
 
 	grpcServer, err := grpcsrv.New(
 		cfg.GRPCAddr,
@@ -181,6 +211,7 @@ func wire(cfg config.Config, tel telemetry.Providers, pool *pgxpool.Pool) (*App,
 		meter,
 	)
 	if err != nil {
+		group.Close()
 		publisher.Close()
 		_ = pushClient.Close()
 		return nil, err
@@ -200,11 +231,13 @@ func wire(cfg config.Config, tel telemetry.Providers, pool *pgxpool.Pool) (*App,
 	)
 	if err != nil {
 		_ = grpcServer.GracefulStop(context.Background())
+		group.Close()
 		publisher.Close()
 		_ = pushClient.Close()
 		return nil, err
 	}
 	poller.Start(context.Background())
+	commands.Start(context.Background())
 
 	return &App{
 		Logger: log,
@@ -217,8 +250,16 @@ func wire(cfg config.Config, tel telemetry.Providers, pool *pgxpool.Pool) (*App,
 			WriteTimeout:      cfg.HTTPWriteTimeout,
 			IdleTimeout:       cfg.HTTPIdleTimeout,
 		},
-		stopBackground: poller.Shutdown,
+		stopBackground: func(ctx context.Context) error {
+			pollerErr := poller.Shutdown(ctx)
+			consumerErr := commands.Shutdown(ctx)
+			if pollerErr != nil {
+				return pollerErr
+			}
+			return consumerErr
+		},
 		close: func(ctx context.Context) {
+			group.Close()
 			publisher.Close()
 			_ = pushClient.Close()
 			if err := tel.Shutdown(ctx); err != nil {
