@@ -22,6 +22,8 @@ import (
 	grpcfinish "github.com/kodmiq/TripGo-Avito-/internal/grpc/trip/finish"
 	grpcget "github.com/kodmiq/TripGo-Avito-/internal/grpc/trip/get"
 	grpclist "github.com/kodmiq/TripGo-Avito-/internal/grpc/trip/listpositions"
+	grpcwatch "github.com/kodmiq/TripGo-Avito-/internal/grpc/trip/watch"
+	live "github.com/kodmiq/TripGo-Avito-/internal/live/positions"
 	"github.com/kodmiq/TripGo-Avito-/internal/model"
 )
 
@@ -57,6 +59,10 @@ func (noopList) List(context.Context, uuid.UUID) ([]model.Position, error) { ret
 
 func TestHealthReflectionAndRecover(t *testing.T) {
 	log := slog.New(slog.DiscardHandler)
+	hub, err := live.New(live.DefaultBuffer)
+	if err != nil {
+		t.Fatalf("hub: %v", err)
+	}
 	srv, err := server.New(
 		"127.0.0.1:0",
 		grpccreate.New(panicCreate{}, log),
@@ -64,6 +70,7 @@ func TestHealthReflectionAndRecover(t *testing.T) {
 		grpcfinish.New(noopFinish{}, log),
 		grpcadd.New(noopAdd{}, noopCancel{}, log),
 		grpclist.New(noopList{}, log),
+		grpcwatch.New(hub, log),
 		log,
 		sdktrace.NewTracerProvider(),
 		noop.NewMeterProvider().Meter("test"),

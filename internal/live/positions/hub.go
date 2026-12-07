@@ -93,6 +93,12 @@ func (h *Hub) Publish(pos model.Position) {
 	}
 }
 
+func (h *Hub) Subscribers(tripID uuid.UUID) int {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	return len(h.trips[tripID])
+}
+
 func (h *Hub) CloseTrip(tripID uuid.UUID) {
 	h.mu.Lock()
 	defer h.mu.Unlock()

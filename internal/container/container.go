@@ -19,6 +19,7 @@ import (
 	grpcfinish "github.com/kodmiq/TripGo-Avito-/internal/grpc/trip/finish"
 	grpcget "github.com/kodmiq/TripGo-Avito-/internal/grpc/trip/get"
 	grpclist "github.com/kodmiq/TripGo-Avito-/internal/grpc/trip/listpositions"
+	grpcwatch "github.com/kodmiq/TripGo-Avito-/internal/grpc/trip/watch"
 	"github.com/kodmiq/TripGo-Avito-/internal/http/health"
 	"github.com/kodmiq/TripGo-Avito-/internal/http/ready"
 	"github.com/kodmiq/TripGo-Avito-/internal/http/server"
@@ -31,6 +32,7 @@ import (
 	"github.com/kodmiq/TripGo-Avito-/internal/infra/postgres"
 	"github.com/kodmiq/TripGo-Avito-/internal/infra/postgres/transaction"
 	"github.com/kodmiq/TripGo-Avito-/internal/infra/telemetry"
+	live "github.com/kodmiq/TripGo-Avito-/internal/live/positions"
 	"github.com/kodmiq/TripGo-Avito-/internal/repository/command"
 	"github.com/kodmiq/TripGo-Avito-/internal/repository/idempotency"
 	"github.com/kodmiq/TripGo-Avito-/internal/repository/position"
@@ -181,13 +183,20 @@ func wire(cfg config.Config, tel telemetry.Providers, pool *pgxpool.Pool) (*App,
 		return nil, err
 	}
 
+	feed, err := live.New(live.DefaultBuffer)
+	if err != nil {
+		group.Close()
+		publisher.Close()
+		_ = pushClient.Close()
+		return nil, err
+	}
 	createTrip := createuc.New(tx, trips, history, keys, cfg.IdempotencyTTL, clock, systemIDs{}, log, tel.Trips)
 	getTrip := getuc.New(trips)
-	finishTrip := kafka.FinishWithEvent(
+	finishTrip := live.NotifyFinished(kafka.FinishWithEvent(
 		finishuc.New(tx, trips, history, clock, log, tel.Trips),
 		publisher.PublishCompleted,
-	)
-	addPosition := adduc.New(tx, points, clock, log, tel.Positions)
+	), feed)
+	addPosition := live.NotifySaved(adduc.New(tx, points, clock, log, tel.Positions), feed)
 	listPositions := listuc.New(trips, points)
 	commands := tripcommands.New(
 		tripcommands.Config{Pause: cfg.BrokerTimeout},
@@ -206,6 +215,7 @@ func wire(cfg config.Config, tel telemetry.Providers, pool *pgxpool.Pool) (*App,
 		grpcfinish.New(finishTrip, log),
 		grpcadd.New(addPosition, poller, log),
 		grpclist.New(listPositions, log),
+		grpcwatch.New(feed, log),
 		log,
 		tel.Tracer,
 		meter,

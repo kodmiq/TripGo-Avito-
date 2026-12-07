@@ -114,7 +114,7 @@ func TestSlowSubscriberDoesNotBlockTheOthers(t *testing.T) {
 		t.Fatalf("third position = %v", third)
 	}
 
-	var slowIDs []int64
+	slowIDs := make([]int64, 0, 1)
 	for pos := range slow {
 		slowIDs = append(slowIDs, pos.ID)
 	}

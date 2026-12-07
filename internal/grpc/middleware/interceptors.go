@@ -32,6 +32,24 @@ func Recover(log *slog.Logger) grpc.UnaryServerInterceptor {
 	}
 }
 
+func RecoverStream(log *slog.Logger) grpc.StreamServerInterceptor {
+	return func(srv any, ss grpc.ServerStream, info *grpc.StreamServerInfo, handler grpc.StreamHandler) (err error) {
+		defer func() {
+			p := recover()
+			if p == nil {
+				return
+			}
+			log.ErrorContext(ss.Context(), "panic recovered",
+				"method", info.FullMethod,
+				"err", fmt.Sprint(p),
+				"stack", string(debug.Stack()),
+			)
+			err = status.Error(codes.Internal, "internal error")
+		}()
+		return handler(srv, ss)
+	}
+}
+
 func Logging(log *slog.Logger) grpc.UnaryServerInterceptor {
 	return func(ctx context.Context, req any, info *grpc.UnaryServerInfo, handler grpc.UnaryHandler) (any, error) {
 		start := time.Now()
