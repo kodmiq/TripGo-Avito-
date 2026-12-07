@@ -41,7 +41,16 @@ type Config struct {
 	PositionQueueSize     int
 	PositionScanBatchSize int
 	PushHTTPURL           string
+	PushGRPCAddr          string
 	PushRequestTimeout    time.Duration
+
+	GRPCAddr             string
+	BrokerBrokers        string
+	BrokerTimeout        time.Duration
+	TripEventsTopic      string
+	TripCommandsTopic    string
+	TripCommandsDLQTopic string
+	ConsumerGroup        string
 }
 
 // LoadDotEnv читает .env.example, затем перекрывает его файлом .env от tripgoctl.
@@ -143,7 +152,31 @@ func Parse() (Config, error) {
 	if cfg.PushHTTPURL, err = required("PUSH_HTTP_URL"); err != nil {
 		return Config{}, err
 	}
+	if cfg.PushGRPCAddr, err = required("PUSH_GRPC_ADDR"); err != nil {
+		return Config{}, err
+	}
 	if cfg.PushRequestTimeout, err = duration("PUSH_REQUEST_TIMEOUT"); err != nil {
+		return Config{}, err
+	}
+	if cfg.GRPCAddr, err = required("GRPC_ADDR"); err != nil {
+		return Config{}, err
+	}
+	if cfg.BrokerBrokers, err = required("BROKER_BROKERS"); err != nil {
+		return Config{}, err
+	}
+	if cfg.BrokerTimeout, err = duration("BROKER_TIMEOUT"); err != nil {
+		return Config{}, err
+	}
+	if cfg.TripEventsTopic, err = required("TRIP_EVENTS_TOPIC"); err != nil {
+		return Config{}, err
+	}
+	if cfg.TripCommandsTopic, err = required("TRIP_COMMANDS_TOPIC"); err != nil {
+		return Config{}, err
+	}
+	if cfg.TripCommandsDLQTopic, err = required("TRIP_COMMANDS_DLQ_TOPIC"); err != nil {
+		return Config{}, err
+	}
+	if cfg.ConsumerGroup, err = required("CONSUMER_GROUP"); err != nil {
 		return Config{}, err
 	}
 	return cfg, nil
