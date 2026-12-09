@@ -1,127 +1,115 @@
-package push
+package push_test
 
 import (
 	"context"
-	"errors"
-	"io"
-	"net/http"
-	"net/http/httptest"
-	"strings"
+	"net"
 	"testing"
 	"time"
 
 	"github.com/google/uuid"
+	"go.opentelemetry.io/otel/metric/noop"
+	"google.golang.org/grpc"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
+
+	"github.com/kodmiq/TripGo-Avito-/internal/gateway/push"
+	pushv1 "github.com/kodmiq/TripGo-Avito-/internal/generated/push/v1"
 )
 
-func TestRequestPositionAccepted(t *testing.T) {
-	var gotBody string
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.URL.Path != "/api/v1/push" || r.Method != http.MethodPost {
-			t.Errorf("request = %s %s", r.Method, r.URL.Path)
-		}
-		raw, _ := io.ReadAll(r.Body)
-		gotBody = string(raw)
-		w.WriteHeader(http.StatusAccepted)
-	}))
-	t.Cleanup(server.Close)
+type fakePush struct {
+	pushv1.UnimplementedPushServiceServer
+	code  codes.Code
+	got   *pushv1.SendPushRequest
+	block bool
+}
 
-	client, err := New(server.URL, time.Second, nil)
-	if err != nil {
-		t.Fatalf("New() = %v", err)
+func (f *fakePush) SendPush(ctx context.Context, req *pushv1.SendPushRequest) (*pushv1.SendPushResponse, error) {
+	f.got = req
+	if f.block {
+		<-ctx.Done()
+		return nil, status.FromContextError(ctx.Err()).Err()
 	}
-	t.Cleanup(client.Close)
+	if f.code != codes.OK {
+		return nil, status.Error(f.code, "rejected")
+	}
+	return &pushv1.SendPushResponse{MessageId: "ok"}, nil
+}
 
+func TestRequestPosition(t *testing.T) {
+	fake := &fakePush{}
+	client := dial(t, fake, time.Second)
 	driverID := uuid.MustParse("8860b315-ec86-42eb-a17c-7c163d721ff5")
 	tripID := uuid.MustParse("1f0a9c62-4a1c-4f2e-9d33-2a4bb0f0b111")
 	if err := client.RequestPosition(context.Background(), driverID, tripID); err != nil {
 		t.Fatalf("RequestPosition() = %v", err)
 	}
-	if !strings.Contains(gotBody, `"kind":"REQUEST_POSITION"`) || !strings.Contains(gotBody, tripID.String()) || !strings.Contains(gotBody, driverID.String()) {
-		t.Fatalf("body = %s", gotBody)
+	if fake.got.GetKind() != pushv1.PushKind_PUSH_KIND_REQUEST_POSITION || fake.got.GetData()["trip_id"] != tripID.String() || fake.got.GetRecipientId() != driverID.String() {
+		t.Fatalf("request = %+v", fake.got)
 	}
 }
 
-func TestRequestPositionDistinguishesStatusAndTransport(t *testing.T) {
+func TestRequestPositionCodes(t *testing.T) {
 	tests := []struct {
-		name   string
-		status int
+		name    string
+		code    codes.Code
+		block   bool
+		timeout time.Duration
+		want    string
 	}{
-		{name: "bad request", status: http.StatusBadRequest},
-		{name: "unavailable", status: http.StatusServiceUnavailable},
+		{name: "unavailable", code: codes.Unavailable, timeout: time.Second, want: "push service unavailable"},
+		{name: "rate limit", code: codes.ResourceExhausted, timeout: time.Second, want: "push service rate limited"},
+		{name: "deadline", block: true, timeout: 20 * time.Millisecond, want: "push service deadline exceeded"},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
-				w.WriteHeader(tt.status)
-			}))
-			t.Cleanup(server.Close)
-			client, err := New(server.URL, time.Second, nil)
-			if err != nil {
-				t.Fatalf("New() = %v", err)
-			}
-			err = client.RequestPosition(context.Background(), uuid.New(), uuid.New())
-			var status *StatusError
-			if !errors.As(err, &status) || status.Code != tt.status {
+			client := dial(t, &fakePush{code: tt.code, block: tt.block}, tt.timeout)
+			err := client.RequestPosition(context.Background(), uuid.New(), uuid.New())
+			var call *push.CallError
+			if status.Code(err) == codes.OK {
 				t.Fatalf("RequestPosition() = %v", err)
 			}
-			if strings.Contains(err.Error(), "transport") {
-				t.Fatalf("status error looks like transport: %v", err)
+			if !asCall(err, &call) || call.Error() != tt.want || call.Code == codes.OK {
+				t.Fatalf("RequestPosition() = %v", err)
 			}
 		})
 	}
 }
 
-func TestRequestPositionTransportError(t *testing.T) {
-	client, err := New("http://127.0.0.1:1", 50*time.Millisecond, nil)
+func TestRequestPositionTransport(t *testing.T) {
+	client, err := push.New("127.0.0.1:1", 50*time.Millisecond, nil, noop.NewMeterProvider().Meter("test"))
 	if err != nil {
 		t.Fatalf("New() = %v", err)
 	}
+	t.Cleanup(func() { _ = client.Close() })
 	err = client.RequestPosition(context.Background(), uuid.New(), uuid.New())
-	var status *StatusError
-	if err == nil || errors.As(err, &status) || !strings.Contains(err.Error(), "push transport") {
+	var call *push.CallError
+	if !asCall(err, &call) || call.Code != codes.Unavailable {
 		t.Fatalf("RequestPosition() = %v", err)
 	}
 }
 
-func TestRequestPositionClosesBody(t *testing.T) {
-	client, err := New("http://push.example", time.Second, nil)
+func dial(t *testing.T, fake *fakePush, timeout time.Duration) *push.Client {
+	t.Helper()
+	lis, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen: %v", err)
+	}
+	srv := grpc.NewServer()
+	pushv1.RegisterPushServiceServer(srv, fake)
+	go func() { _ = srv.Serve(lis) }()
+	t.Cleanup(srv.Stop)
+	client, err := push.New(lis.Addr().String(), timeout, nil, noop.NewMeterProvider().Meter("test"))
 	if err != nil {
 		t.Fatalf("New() = %v", err)
 	}
-	body := &trackingBody{Reader: strings.NewReader(`{"message_id":"1"}`)}
-	client.http.Transport = roundTripper(func(*http.Request) (*http.Response, error) {
-		return &http.Response{
-			StatusCode: http.StatusAccepted,
-			Body:       body,
-			Header:     make(http.Header),
-		}, nil
-	})
-	if err := client.RequestPosition(context.Background(), uuid.New(), uuid.New()); err != nil {
-		t.Fatalf("RequestPosition() = %v", err)
+	t.Cleanup(func() { _ = client.Close() })
+	return client
+}
+
+func asCall(err error, target **push.CallError) bool {
+	call, ok := err.(*push.CallError)
+	if ok {
+		*target = call
 	}
-	if !body.closed {
-		t.Fatal("response body was not closed")
-	}
-}
-
-func TestNewRejectsEmptyURL(t *testing.T) {
-	if _, err := New("  ", time.Second, nil); err == nil {
-		t.Fatal("New() accepted an empty url")
-	}
-}
-
-type trackingBody struct {
-	io.Reader
-	closed bool
-}
-
-func (b *trackingBody) Close() error {
-	b.closed = true
-	return nil
-}
-
-type roundTripper func(*http.Request) (*http.Response, error)
-
-func (f roundTripper) RoundTrip(r *http.Request) (*http.Response, error) {
-	return f(r)
+	return ok
 }

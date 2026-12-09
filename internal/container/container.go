@@ -11,7 +11,15 @@ import (
 	"github.com/jackc/pgx/v5/pgxpool"
 
 	"github.com/kodmiq/TripGo-Avito-/internal/config"
+	"github.com/kodmiq/TripGo-Avito-/internal/consumer/tripcommands"
 	"github.com/kodmiq/TripGo-Avito-/internal/gateway/push"
+	grpcsrv "github.com/kodmiq/TripGo-Avito-/internal/grpc/server"
+	grpcadd "github.com/kodmiq/TripGo-Avito-/internal/grpc/trip/addposition"
+	grpccreate "github.com/kodmiq/TripGo-Avito-/internal/grpc/trip/create"
+	grpcfinish "github.com/kodmiq/TripGo-Avito-/internal/grpc/trip/finish"
+	grpcget "github.com/kodmiq/TripGo-Avito-/internal/grpc/trip/get"
+	grpclist "github.com/kodmiq/TripGo-Avito-/internal/grpc/trip/listpositions"
+	grpcwatch "github.com/kodmiq/TripGo-Avito-/internal/grpc/trip/watch"
 	"github.com/kodmiq/TripGo-Avito-/internal/http/health"
 	"github.com/kodmiq/TripGo-Avito-/internal/http/ready"
 	"github.com/kodmiq/TripGo-Avito-/internal/http/server"
@@ -20,9 +28,12 @@ import (
 	httpfinish "github.com/kodmiq/TripGo-Avito-/internal/http/trip/finish"
 	httpget "github.com/kodmiq/TripGo-Avito-/internal/http/trip/get"
 	httplist "github.com/kodmiq/TripGo-Avito-/internal/http/trip/listpositions"
+	"github.com/kodmiq/TripGo-Avito-/internal/infra/kafka"
 	"github.com/kodmiq/TripGo-Avito-/internal/infra/postgres"
 	"github.com/kodmiq/TripGo-Avito-/internal/infra/postgres/transaction"
 	"github.com/kodmiq/TripGo-Avito-/internal/infra/telemetry"
+	live "github.com/kodmiq/TripGo-Avito-/internal/live/positions"
+	"github.com/kodmiq/TripGo-Avito-/internal/repository/command"
 	"github.com/kodmiq/TripGo-Avito-/internal/repository/idempotency"
 	"github.com/kodmiq/TripGo-Avito-/internal/repository/position"
 	"github.com/kodmiq/TripGo-Avito-/internal/repository/trip"
@@ -38,6 +49,7 @@ import (
 // останавливает фон, потом вызывает Close.
 type App struct {
 	Server         *http.Server
+	GRPC           *grpcsrv.Server
 	Logger         *slog.Logger
 	once           sync.Once
 	close          func(context.Context)
@@ -114,7 +126,7 @@ func wire(cfg config.Config, tel telemetry.Providers, pool *pgxpool.Pool) (*App,
 		return nil, err
 	}
 
-	pushClient, err := push.New(cfg.PushHTTPURL, cfg.PushRequestTimeout, tel.Tracer.Tracer("trip-service"))
+	pushClient, err := push.New(cfg.PushGRPCAddr, cfg.PushRequestTimeout, tel.Tracer, meter)
 	if err != nil {
 		return nil, err
 	}
@@ -134,19 +146,86 @@ func wire(cfg config.Config, tel telemetry.Providers, pool *pgxpool.Pool) (*App,
 		Now:     clock.Now,
 	})
 	if err != nil {
-		pushClient.Close()
+		_ = pushClient.Close()
 		return nil, err
 	}
 	if err := telemetry.WatchPositionPool(meter, poller.QueueSize, poller.ActiveWorkers); err != nil {
-		pushClient.Close()
+		_ = pushClient.Close()
 		return nil, err
 	}
 
+	brokers := kafka.Brokers(cfg.BrokerBrokers)
+	publisher, err := kafka.Dial(kafka.Config{
+		Brokers: brokers,
+		Topic:   cfg.TripEventsTopic,
+		Timeout: cfg.BrokerTimeout,
+	}, log, tel.Tracer.Tracer("trip-service"), tel.Messaging)
+	if err != nil {
+		_ = pushClient.Close()
+		return nil, err
+	}
+	group, err := kafka.DialGroup(kafka.GroupConfig{
+		Brokers:  brokers,
+		Topic:    cfg.TripCommandsTopic,
+		DLQTopic: cfg.TripCommandsDLQTopic,
+		Group:    cfg.ConsumerGroup,
+		Timeout:  cfg.BrokerTimeout,
+	}, log)
+	if err != nil {
+		publisher.Close()
+		_ = pushClient.Close()
+		return nil, err
+	}
+	if err := telemetry.WatchConsumerLag(meter, log, group.Lag); err != nil {
+		group.Close()
+		publisher.Close()
+		_ = pushClient.Close()
+		return nil, err
+	}
+
+	feed, err := live.New(live.DefaultBuffer)
+	if err != nil {
+		group.Close()
+		publisher.Close()
+		_ = pushClient.Close()
+		return nil, err
+	}
 	createTrip := createuc.New(tx, trips, history, keys, cfg.IdempotencyTTL, clock, systemIDs{}, log, tel.Trips)
 	getTrip := getuc.New(trips)
-	finishTrip := finishuc.New(tx, trips, history, clock, log, tel.Trips)
-	addPosition := adduc.New(tx, points, clock, log, tel.Positions)
+	finishTrip := live.NotifyFinished(kafka.FinishWithEvent(
+		finishuc.New(tx, trips, history, clock, log, tel.Trips),
+		publisher.PublishCompleted,
+	), feed)
+	addPosition := live.NotifySaved(adduc.New(tx, points, clock, log, tel.Positions), feed)
 	listPositions := listuc.New(trips, points)
+	commands := tripcommands.New(
+		tripcommands.Config{Pause: cfg.BrokerTimeout},
+		group,
+		group,
+		tripcommands.NewHandler(tx, command.New(pool, cfg.DatabaseQueryTimeout), createTrip),
+		tel.Messaging,
+		log,
+		tel.Tracer.Tracer("trip-service"),
+	)
+
+	grpcServer, err := grpcsrv.New(
+		cfg.GRPCAddr,
+		grpccreate.New(createTrip, log),
+		grpcget.New(getTrip, log),
+		grpcfinish.New(finishTrip, log),
+		grpcadd.New(addPosition, poller, log),
+		grpclist.New(listPositions, log),
+		grpcwatch.New(feed, log),
+		log,
+		tel.Tracer,
+		meter,
+	)
+	if err != nil {
+		group.Close()
+		publisher.Close()
+		_ = pushClient.Close()
+		return nil, err
+	}
 
 	handler, err := server.New(
 		httpcreate.New(createTrip, log),
@@ -161,13 +240,18 @@ func wire(cfg config.Config, tel telemetry.Providers, pool *pgxpool.Pool) (*App,
 		meter,
 	)
 	if err != nil {
-		pushClient.Close()
+		_ = grpcServer.GracefulStop(context.Background())
+		group.Close()
+		publisher.Close()
+		_ = pushClient.Close()
 		return nil, err
 	}
 	poller.Start(context.Background())
+	commands.Start(context.Background())
 
 	return &App{
 		Logger: log,
+		GRPC:   grpcServer,
 		Server: &http.Server{
 			Addr:              cfg.HTTPAddr,
 			Handler:           handler,
@@ -176,9 +260,18 @@ func wire(cfg config.Config, tel telemetry.Providers, pool *pgxpool.Pool) (*App,
 			WriteTimeout:      cfg.HTTPWriteTimeout,
 			IdleTimeout:       cfg.HTTPIdleTimeout,
 		},
-		stopBackground: poller.Shutdown,
+		stopBackground: func(ctx context.Context) error {
+			pollerErr := poller.Shutdown(ctx)
+			consumerErr := commands.Shutdown(ctx)
+			if pollerErr != nil {
+				return pollerErr
+			}
+			return consumerErr
+		},
 		close: func(ctx context.Context) {
-			pushClient.Close()
+			group.Close()
+			publisher.Close()
+			_ = pushClient.Close()
 			if err := tel.Shutdown(ctx); err != nil {
 				log.ErrorContext(ctx, "telemetry shutdown", "err", err)
 			}

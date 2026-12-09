@@ -29,6 +29,7 @@ type Providers struct {
 	DB        *DBTracer
 	Trips     Trips
 	Positions Positions
+	Messaging Messaging
 	shutdown  func(context.Context) error
 }
 
@@ -85,6 +86,10 @@ func Setup(ctx context.Context, cfg config.Config) (Providers, error) {
 	if err != nil {
 		return Providers{}, err
 	}
+	messaging, err := newMessaging(meter)
+	if err != nil {
+		return Providers{}, err
+	}
 
 	return Providers{
 		Logger:    log,
@@ -93,6 +98,7 @@ func Setup(ctx context.Context, cfg config.Config) (Providers, error) {
 		DB:        dbTracer,
 		Trips:     trips,
 		Positions: positions,
+		Messaging: messaging,
 		shutdown: func(ctx context.Context) error {
 			traceErr := tracer.Shutdown(ctx)
 			metricErr := meterProvider.Shutdown(ctx)

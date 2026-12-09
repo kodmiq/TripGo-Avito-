@@ -5,6 +5,16 @@ ENV_LOAD = set -a; [ -f .env.example ] && . ./.env.example; [ -f .env ] && . ./.
 
 generate:
 	go generate ./...
+	protoc \
+		--plugin=protoc-gen-go="$$(go tool -n protoc-gen-go)" \
+		--plugin=protoc-gen-go-grpc="$$(go tool -n protoc-gen-go-grpc)" \
+		--go_out=internal/generated --go_opt=paths=source_relative \
+		--go-grpc_out=internal/generated --go-grpc_opt=paths=source_relative \
+		--go_opt=Mpush/v1/push.proto=github.com/kodmiq/TripGo-Avito-/internal/generated/push/v1 \
+		--go-grpc_opt=Mpush/v1/push.proto=github.com/kodmiq/TripGo-Avito-/internal/generated/push/v1 \
+		-I contracts/proto \
+		contracts/proto/trip/v1/trip_service.proto \
+		contracts/proto/push/v1/push.proto
 
 migrate:
 	$(ENV_LOAD) go tool goose -dir migrations postgres "$$DATABASE_URL" up
@@ -23,7 +33,7 @@ test:
 	go tool cover -func=coverage.out
 
 test-integration:
-	go test -race -count=1 -tags=integration ./internal/repository/...
+	go test -race -count=1 -tags=integration ./internal/repository/... ./internal/consumer/...
 
 lint:
 	golangci-lint run ./...
