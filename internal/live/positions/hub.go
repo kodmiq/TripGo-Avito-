@@ -2,6 +2,7 @@ package positions
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"sync"
 
@@ -10,23 +11,60 @@ import (
 	"github.com/kodmiq/TripGo-Avito-/internal/model"
 )
 
+var ErrOverflow = errors.New("position subscriber overflow")
+
 const DefaultBuffer = 16
 
 type Hub struct {
-	mu     sync.Mutex
-	buffer int
-	next   uint64
-	trips  map[uuid.UUID]map[uint64]*slot
-	closed bool
+	mu       sync.Mutex
+	buffer   int
+	next     uint64
+	trips    map[uuid.UUID]map[uint64]*slot
+	finished map[uuid.UUID]struct{}
+	closed   bool
 }
 
 type slot struct {
-	ch   chan model.Position
-	once sync.Once
+	mu     sync.Mutex
+	ch     chan model.Position
+	reason error
+	once   sync.Once
 }
 
-func (s *slot) shutdown() {
-	s.once.Do(func() { close(s.ch) })
+func (s *slot) shutdown(reason error) {
+	s.once.Do(func() {
+		s.mu.Lock()
+		s.reason = reason
+		s.mu.Unlock()
+		close(s.ch)
+	})
+}
+
+func (s *slot) err() error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.reason
+}
+
+type Subscription struct {
+	events <-chan model.Position
+	slot   *slot
+	cancel func()
+}
+
+func (s Subscription) Events() <-chan model.Position { return s.events }
+
+func (s Subscription) Cancel() {
+	if s.cancel != nil {
+		s.cancel()
+	}
+}
+
+func (s Subscription) Err() error {
+	if s.slot == nil {
+		return nil
+	}
+	return s.slot.err()
 }
 
 func New(buffer int) (*Hub, error) {
@@ -34,18 +72,20 @@ func New(buffer int) (*Hub, error) {
 		return nil, fmt.Errorf("position subscriber buffer must be greater than 0")
 	}
 	return &Hub{
-		buffer: buffer,
-		trips:  make(map[uuid.UUID]map[uint64]*slot),
+		buffer:   buffer,
+		trips:    make(map[uuid.UUID]map[uint64]*slot),
+		finished: make(map[uuid.UUID]struct{}),
 	}, nil
 }
 
-func (h *Hub) Subscribe(tripID uuid.UUID) (<-chan model.Position, func()) {
+func (h *Hub) Subscribe(tripID uuid.UUID) Subscription {
 	h.mu.Lock()
 	defer h.mu.Unlock()
 	if h.closed {
-		ch := make(chan model.Position)
-		close(ch)
-		return ch, func() {}
+		return closedSubscription()
+	}
+	if _, done := h.finished[tripID]; done {
+		return closedSubscription()
 	}
 	slots := h.trips[tripID]
 	if slots == nil {
@@ -64,13 +104,19 @@ func (h *Hub) Subscribe(tripID uuid.UUID) (<-chan model.Position, func()) {
 		if !ok {
 			return
 		}
-		found.shutdown()
+		found.shutdown(nil)
 		delete(current, id)
 		if len(current) == 0 {
 			delete(h.trips, tripID)
 		}
 	}
-	return sub.ch, cancel
+	return Subscription{events: sub.ch, slot: sub, cancel: cancel}
+}
+
+func closedSubscription() Subscription {
+	ch := make(chan model.Position)
+	close(ch)
+	return Subscription{events: ch, cancel: func() {}}
 }
 
 func (h *Hub) Publish(pos model.Position) {
@@ -84,7 +130,7 @@ func (h *Hub) Publish(pos model.Position) {
 		select {
 		case sub.ch <- pos:
 		default:
-			sub.shutdown()
+			sub.shutdown(ErrOverflow)
 			delete(slots, id)
 		}
 	}
@@ -102,6 +148,7 @@ func (h *Hub) Subscribers(tripID uuid.UUID) int {
 func (h *Hub) CloseTrip(tripID uuid.UUID) {
 	h.mu.Lock()
 	defer h.mu.Unlock()
+	h.finished[tripID] = struct{}{}
 	h.closeTrip(tripID)
 }
 
@@ -119,7 +166,7 @@ func (h *Hub) Close() {
 
 func (h *Hub) closeTrip(tripID uuid.UUID) {
 	for _, sub := range h.trips[tripID] {
-		sub.shutdown()
+		sub.shutdown(nil)
 	}
 	delete(h.trips, tripID)
 }

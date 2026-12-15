@@ -3,7 +3,6 @@ package watch
 import (
 	"context"
 	"io"
-	"log/slog"
 	"net"
 	"testing"
 	"time"
@@ -15,6 +14,7 @@ import (
 	"google.golang.org/grpc/credentials/insecure"
 	"google.golang.org/grpc/status"
 
+	domain "github.com/kodmiq/TripGo-Avito-/internal/domain/trip"
 	tripv1 "github.com/kodmiq/TripGo-Avito-/internal/generated/trip/v1"
 	live "github.com/kodmiq/TripGo-Avito-/internal/live/positions"
 	"github.com/kodmiq/TripGo-Avito-/internal/model"
@@ -29,6 +29,30 @@ func TestWatchRejectsBadTripID(t *testing.T) {
 	err := handler.Watch(&tripv1.WatchTripPositionsRequest{TripId: "nope"}, &fakeStream{ctx: context.Background()})
 	if status.Code(err) != codes.InvalidArgument {
 		t.Fatalf("code = %s", status.Code(err))
+	}
+}
+
+func TestWatchMissingTrip(t *testing.T) {
+	handler := New(newHub(t), missingTrips{})
+	err := handler.Watch(&tripv1.WatchTripPositionsRequest{TripId: uuid.New().String()}, &fakeStream{ctx: context.Background()})
+	if status.Code(err) != codes.NotFound {
+		t.Fatalf("code = %s", status.Code(err))
+	}
+}
+
+func TestWatchCompletedTripClosesImmediately(t *testing.T) {
+	handler := New(newHub(t), staticTrips{status: string(domain.StatusCompleted)})
+	errCh := make(chan error, 1)
+	go func() {
+		errCh <- handler.Watch(&tripv1.WatchTripPositionsRequest{TripId: uuid.New().String()}, &fakeStream{ctx: context.Background()})
+	}()
+	select {
+	case err := <-errCh:
+		if err != nil {
+			t.Fatalf("Watch() = %v", err)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("completed trip left the stream open")
 	}
 }
 
@@ -71,13 +95,13 @@ func TestSlowSendDoesNotBlockOtherSubscribers(t *testing.T) {
 	if err != nil {
 		t.Fatalf("New() = %v", err)
 	}
-	handler := New(hub, slog.New(slog.DiscardHandler))
+	handler := New(hub, staticTrips{status: string(domain.StatusActive)})
 	tripID := uuid.New()
-	fast, cancelFast := hub.Subscribe(tripID)
-	defer cancelFast()
+	fast := hub.Subscribe(tripID)
+	defer fast.Cancel()
 	got := make(chan int64, 4)
 	go func() {
-		for pos := range fast {
+		for pos := range fast.Events() {
 			got <- pos.ID
 		}
 	}()
@@ -113,7 +137,7 @@ func TestSlowSendDoesNotBlockOtherSubscribers(t *testing.T) {
 	close(hold)
 	select {
 	case watchErr := <-errCh:
-		if watchErr != nil {
+		if status.Code(watchErr) != codes.ResourceExhausted {
 			t.Fatalf("Watch() = %v", watchErr)
 		}
 	case <-time.After(time.Second):
@@ -130,13 +154,34 @@ func (s service) WatchTripPositions(req *tripv1.WatchTripPositionsRequest, strea
 	return s.watch.Watch(req, stream)
 }
 
+func newHub(t *testing.T) *live.Hub {
+	t.Helper()
+	hub, err := live.New(1)
+	if err != nil {
+		t.Fatalf("New() = %v", err)
+	}
+	return hub
+}
+
+type staticTrips struct{ status string }
+
+func (s staticTrips) Get(context.Context, uuid.UUID) (model.Trip, error) {
+	return model.Trip{Status: s.status}, nil
+}
+
+type missingTrips struct{}
+
+func (missingTrips) Get(context.Context, uuid.UUID) (model.Trip, error) {
+	return model.Trip{}, domain.ErrTripNotFound
+}
+
 func newHandler(t *testing.T, buffer int) *Handler {
 	t.Helper()
 	hub, err := live.New(buffer)
 	if err != nil {
 		t.Fatalf("New() = %v", err)
 	}
-	return New(hub, slog.New(slog.DiscardHandler))
+	return New(hub, staticTrips{status: string(domain.StatusActive)})
 }
 
 func startWatch(t *testing.T, buffer int) (*live.Hub, string) {
@@ -145,7 +190,7 @@ func startWatch(t *testing.T, buffer int) (*live.Hub, string) {
 	if err != nil {
 		t.Fatalf("New() = %v", err)
 	}
-	handler := New(hub, slog.New(slog.DiscardHandler))
+	handler := New(hub, staticTrips{status: string(domain.StatusActive)})
 	lis, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
 		t.Fatalf("listen: %v", err)

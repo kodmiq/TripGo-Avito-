@@ -35,20 +35,34 @@ func TestSubscribersReceiveTheSamePosition(t *testing.T) {
 func TestCloseTripEndsSubscribers(t *testing.T) {
 	hub := newHub(t, 1)
 	tripID := uuid.New()
-	events, cancel := hub.Subscribe(tripID)
-	defer cancel()
+	sub := hub.Subscribe(tripID)
+	defer sub.Cancel()
 
 	hub.CloseTrip(tripID)
-	if _, ok := <-events; ok {
+	if _, ok := <-sub.Events(); ok {
 		t.Fatal("subscriber still open after finish")
+	}
+	if sub.Err() != nil {
+		t.Fatalf("finish err = %v", sub.Err())
+	}
+}
+
+func TestSubscribeAfterFinishIsAlreadyClosed(t *testing.T) {
+	hub := newHub(t, 1)
+	tripID := uuid.New()
+	hub.CloseTrip(tripID)
+	sub := hub.Subscribe(tripID)
+	defer sub.Cancel()
+	if _, ok := <-sub.Events(); ok {
+		t.Fatal("subscription opened after finish")
 	}
 }
 
 func TestFinishErrorKeepsSubscribers(t *testing.T) {
 	hub := newHub(t, 1)
 	tripID := uuid.New()
-	events, cancel := hub.Subscribe(tripID)
-	defer cancel()
+	sub := hub.Subscribe(tripID)
+	defer sub.Cancel()
 	finish := NotifyFinished(failingFinish{}, hub)
 
 	_, err := finish.Finish(context.Background(), tripID)
@@ -56,7 +70,7 @@ func TestFinishErrorKeepsSubscribers(t *testing.T) {
 		t.Fatal("Finish() error = nil")
 	}
 	hub.Publish(model.Position{ID: 3, TripID: tripID})
-	if got := <-events; got.ID != 3 {
+	if got := <-sub.Events(); got.ID != 3 {
 		t.Fatalf("position id = %d", got.ID)
 	}
 }
@@ -64,14 +78,14 @@ func TestFinishErrorKeepsSubscribers(t *testing.T) {
 func TestSavedPositionIsPublished(t *testing.T) {
 	hub := newHub(t, 1)
 	tripID := uuid.New()
-	events, cancel := hub.Subscribe(tripID)
-	defer cancel()
+	sub := hub.Subscribe(tripID)
+	defer sub.Cancel()
 	saved := NotifySaved(fixedSave{pos: model.Position{ID: 9, TripID: tripID}}, hub)
 
 	if _, err := saved.Add(context.Background(), model.NewPosition{TripID: tripID}); err != nil {
 		t.Fatalf("Add() = %v", err)
 	}
-	if got := <-events; got.ID != 9 {
+	if got := <-sub.Events(); got.ID != 9 {
 		t.Fatalf("position id = %d", got.ID)
 	}
 }
@@ -79,14 +93,14 @@ func TestSavedPositionIsPublished(t *testing.T) {
 func TestSlowSubscriberDoesNotBlockTheOthers(t *testing.T) {
 	hub := newHub(t, 1)
 	tripID := uuid.New()
-	fast, cancelFast := hub.Subscribe(tripID)
-	defer cancelFast()
-	slow, cancelSlow := hub.Subscribe(tripID)
-	defer cancelSlow()
+	fast := hub.Subscribe(tripID)
+	defer fast.Cancel()
+	slow := hub.Subscribe(tripID)
+	defer slow.Cancel()
 
 	got := make(chan int64, 4)
 	go func() {
-		for pos := range fast {
+		for pos := range fast.Events() {
 			got <- pos.ID
 		}
 	}()
@@ -115,20 +129,20 @@ func TestSlowSubscriberDoesNotBlockTheOthers(t *testing.T) {
 	}
 
 	slowIDs := make([]int64, 0, 1)
-	for pos := range slow {
+	for pos := range slow.Events() {
 		slowIDs = append(slowIDs, pos.ID)
 	}
-	if len(slowIDs) != 1 || slowIDs[0] != 1 {
-		t.Fatalf("slow subscriber got %v", slowIDs)
+	if len(slowIDs) != 1 || slowIDs[0] != 1 || !errors.Is(slow.Err(), ErrOverflow) {
+		t.Fatalf("slow subscriber got %v err=%v", slowIDs, slow.Err())
 	}
 }
 
 func TestSubscribeAfterClose(t *testing.T) {
 	hub := newHub(t, 1)
 	hub.Close()
-	events, cancel := hub.Subscribe(uuid.New())
-	defer cancel()
-	if _, ok := <-events; ok {
+	sub := hub.Subscribe(uuid.New())
+	defer sub.Cancel()
+	if _, ok := <-sub.Events(); ok {
 		t.Fatal("subscription opened after shutdown")
 	}
 }
@@ -144,11 +158,11 @@ func newHub(t *testing.T, buffer int) *Hub {
 
 func collect(t *testing.T, hub *Hub, tripID uuid.UUID) <-chan int64 {
 	t.Helper()
-	events, cancel := hub.Subscribe(tripID)
-	t.Cleanup(cancel)
+	sub := hub.Subscribe(tripID)
+	t.Cleanup(sub.Cancel)
 	out := make(chan int64, 1)
 	go func() {
-		pos, ok := <-events
+		pos, ok := <-sub.Events()
 		if ok {
 			out <- pos.ID
 		}

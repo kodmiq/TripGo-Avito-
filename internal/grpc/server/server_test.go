@@ -53,6 +53,12 @@ type noopCancel struct{}
 
 func (noopCancel) Cancel(context.Context, uuid.UUID) {}
 
+type activeTrip struct{}
+
+func (activeTrip) Get(context.Context, uuid.UUID) (model.Trip, error) {
+	return model.Trip{Status: "active"}, nil
+}
+
 type noopList struct{}
 
 func (noopList) List(context.Context, uuid.UUID) ([]model.Position, error) { return nil, nil }
@@ -70,7 +76,7 @@ func TestHealthReflectionAndRecover(t *testing.T) {
 		grpcfinish.New(noopFinish{}, log),
 		grpcadd.New(noopAdd{}, noopCancel{}, log),
 		grpclist.New(noopList{}, log),
-		grpcwatch.New(hub, log),
+		grpcwatch.New(hub, activeTrip{}),
 		log,
 		sdktrace.NewTracerProvider(),
 		noop.NewMeterProvider().Meter("test"),
