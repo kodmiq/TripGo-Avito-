@@ -59,7 +59,7 @@ func New(
 	if err != nil {
 		return nil, fmt.Errorf("listen grpc %s: %w", addr, err)
 	}
-	metrics, err := middleware.Metrics(meter)
+	unaryMetrics, streamMetrics, err := middleware.Metrics(meter)
 	if err != nil {
 		_ = lis.Close()
 		return nil, err
@@ -73,11 +73,15 @@ func New(
 			otelgrpc.WithPropagators(propagator),
 		)),
 		grpc.ChainUnaryInterceptor(
-			middleware.Recover(log),
 			middleware.Logging(log),
-			metrics,
+			unaryMetrics,
+			middleware.Recover(log),
 		),
-		grpc.ChainStreamInterceptor(middleware.RecoverStream(log)),
+		grpc.ChainStreamInterceptor(
+			middleware.LoggingStream(log),
+			streamMetrics,
+			middleware.RecoverStream(log),
+		),
 	)
 	healthServer := health.NewServer()
 	healthpb.RegisterHealthServer(rpc, healthServer)

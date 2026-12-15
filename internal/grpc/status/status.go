@@ -29,14 +29,21 @@ func From(err error) error {
 	case errors.Is(err, domain.ErrDriverBusy), errors.Is(err, domain.ErrIdempotencyConflict):
 		return status.Error(codes.AlreadyExists, err.Error())
 	default:
-		return status.Error(codes.Internal, "internal error")
+		return &causedStatus{status: status.New(codes.Internal, "internal error"), cause: err}
 	}
 }
 
-func Log(log *slog.Logger, ctx context.Context, err error) error {
-	mapped := From(err)
-	if status.Code(mapped) == codes.Internal {
-		log.ErrorContext(ctx, "request failed", "err", err)
-	}
-	return mapped
+type causedStatus struct {
+	status *status.Status
+	cause  error
+}
+
+func (e *causedStatus) Error() string { return e.status.Err().Error() }
+
+func (e *causedStatus) Unwrap() error { return e.cause }
+
+func (e *causedStatus) GRPCStatus() *status.Status { return e.status }
+
+func Log(_ *slog.Logger, _ context.Context, err error) error {
+	return From(err)
 }
