@@ -1,136 +1,116 @@
 package push
 
 import (
-	"bytes"
 	"context"
-	"encoding/json"
 	"fmt"
-	"io"
-	"net"
-	"net/http"
 	"strings"
 	"time"
 
 	"github.com/google/uuid"
+	"go.opentelemetry.io/contrib/instrumentation/google.golang.org/grpc/otelgrpc"
 	"go.opentelemetry.io/otel/attribute"
-	"go.opentelemetry.io/otel/codes"
+	"go.opentelemetry.io/otel/metric"
+	metricnoop "go.opentelemetry.io/otel/metric/noop"
 	"go.opentelemetry.io/otel/propagation"
 	"go.opentelemetry.io/otel/trace"
-	"go.opentelemetry.io/otel/trace/noop"
+	tracenoop "go.opentelemetry.io/otel/trace/noop"
+	"google.golang.org/grpc"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/credentials/insecure"
+	"google.golang.org/grpc/status"
+
+	pushv1 "github.com/kodmiq/TripGo-Avito-/internal/generated/push/v1"
 )
 
-const pushPath = "/api/v1/push"
-
-// StatusError — Push Service ответил кодом 4xx или 5xx. Это не ошибка транспорта.
-type StatusError struct {
-	Code int
+type CallError struct {
+	Code codes.Code
+	err  error
 }
 
-func (e *StatusError) Error() string {
-	if e.Code >= http.StatusInternalServerError {
-		return fmt.Sprintf("push service unavailable: status %d", e.Code)
+func (e *CallError) Error() string {
+	switch e.Code {
+	case codes.Unavailable:
+		return "push service unavailable"
+	case codes.DeadlineExceeded:
+		return "push service deadline exceeded"
+	case codes.ResourceExhausted:
+		return "push service rate limited"
+	default:
+		return fmt.Sprintf("push service call failed: %s", e.Code.String())
 	}
-	return fmt.Sprintf("push service rejected request: status %d", e.Code)
 }
 
-// Client ходит в Push Service своим http.Client. Таймаут задаётся и на клиенте, и контекстом задачи.
+func (e *CallError) Unwrap() error { return e.err }
+
 type Client struct {
-	url    string
-	http   *http.Client
-	tracer trace.Tracer
+	conn     *grpc.ClientConn
+	api      pushv1.PushServiceClient
+	timeout  time.Duration
+	duration metric.Float64Histogram
 }
 
-func New(baseURL string, timeout time.Duration, tracer trace.Tracer) (*Client, error) {
-	baseURL = strings.TrimRight(strings.TrimSpace(baseURL), "/")
-	if baseURL == "" {
-		return nil, fmt.Errorf("push base url is empty")
+func New(addr string, timeout time.Duration, provider trace.TracerProvider, meter metric.Meter) (*Client, error) {
+	addr = strings.TrimSpace(addr)
+	if addr == "" {
+		return nil, fmt.Errorf("push grpc address is empty")
 	}
 	if timeout <= 0 {
 		return nil, fmt.Errorf("push timeout must be greater than 0")
 	}
-	if tracer == nil {
-		tracer = noop.NewTracerProvider().Tracer("trip-service")
+	if provider == nil {
+		provider = tracenoop.NewTracerProvider()
+	}
+	if meter == nil {
+		meter = metricnoop.NewMeterProvider().Meter("trip-service")
+	}
+	duration, err := meter.Float64Histogram(
+		"rpc.client.duration",
+		metric.WithUnit("s"),
+		metric.WithDescription("Outgoing gRPC call duration"),
+	)
+	if err != nil {
+		return nil, fmt.Errorf("rpc.client.duration: %w", err)
+	}
+	conn, err := grpc.NewClient(addr,
+		grpc.WithTransportCredentials(insecure.NewCredentials()),
+		grpc.WithStatsHandler(otelgrpc.NewClientHandler(
+			otelgrpc.WithTracerProvider(provider),
+			otelgrpc.WithMeterProvider(metricnoop.NewMeterProvider()),
+			otelgrpc.WithPropagators(propagation.TraceContext{}),
+		)),
+	)
+	if err != nil {
+		return nil, fmt.Errorf("dial push service: %w", err)
 	}
 	return &Client{
-		url:    baseURL + pushPath,
-		tracer: tracer,
-		http: &http.Client{
-			Timeout: timeout,
-			Transport: &http.Transport{
-				Proxy: http.ProxyFromEnvironment,
-				DialContext: (&net.Dialer{
-					Timeout:   timeout,
-					KeepAlive: 30 * time.Second,
-				}).DialContext,
-				ForceAttemptHTTP2:     true,
-				MaxIdleConns:          10,
-				IdleConnTimeout:       90 * time.Second,
-				TLSHandshakeTimeout:   timeout,
-				ResponseHeaderTimeout: timeout,
-				ExpectContinueTimeout: time.Second,
-			},
-		},
+		conn:     conn,
+		api:      pushv1.NewPushServiceClient(conn),
+		timeout:  timeout,
+		duration: duration,
 	}, nil
 }
 
-// Close закрывает простаивающие соединения. Вызывается после остановки воркеров.
-func (c *Client) Close() {
-	c.http.CloseIdleConnections()
+func (c *Client) Close() error {
+	return c.conn.Close()
 }
 
-// RequestPosition просит устройство водителя прислать координату поездки.
 func (c *Client) RequestPosition(ctx context.Context, driverID, tripID uuid.UUID) error {
-	ctx, span := c.tracer.Start(ctx, "push.request", trace.WithAttributes(
-		attribute.String("trip_id", tripID.String()),
-		attribute.String("http.request.method", http.MethodPost),
-	))
-	defer span.End()
-
-	body, err := json.Marshal(pushBody{
-		RequestID:   uuid.NewString(),
-		RecipientID: driverID.String(),
-		Kind:        "REQUEST_POSITION",
+	ctx, cancel := context.WithTimeout(ctx, c.timeout)
+	defer cancel()
+	started := time.Now()
+	_, err := c.api.SendPush(ctx, &pushv1.SendPushRequest{
+		RequestId:   uuid.NewString(),
+		RecipientId: driverID.String(),
+		Kind:        pushv1.PushKind_PUSH_KIND_REQUEST_POSITION,
 		Data:        map[string]string{"trip_id": tripID.String()},
 	})
-	if err != nil {
-		span.RecordError(err)
-		span.SetStatus(codes.Error, "encode")
-		return fmt.Errorf("encode push request: %w", err)
-	}
-
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, c.url, bytes.NewReader(body))
-	if err != nil {
-		span.RecordError(err)
-		span.SetStatus(codes.Error, "request")
-		return fmt.Errorf("build push request: %w", err)
-	}
-	req.Header.Set("Content-Type", "application/json")
-	propagation.TraceContext{}.Inject(ctx, propagation.HeaderCarrier(req.Header))
-
-	resp, err := c.http.Do(req)
-	if err != nil {
-		span.RecordError(err)
-		span.SetStatus(codes.Error, "transport")
-		return fmt.Errorf("push transport: %w", err)
-	}
-	defer func() {
-		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 1<<20))
-		_ = resp.Body.Close()
-	}()
-
-	if resp.StatusCode == http.StatusAccepted {
+	code := status.Code(err)
+	c.duration.Record(ctx, time.Since(started).Seconds(), metric.WithAttributes(
+		attribute.String("rpc.method", pushv1.PushService_SendPush_FullMethodName),
+		attribute.Int("rpc.grpc.status_code", int(code)),
+	))
+	if err == nil {
 		return nil
 	}
-	statusErr := &StatusError{Code: resp.StatusCode}
-	span.RecordError(statusErr)
-	span.SetStatus(codes.Error, statusErr.Error())
-	span.SetAttributes(attribute.Int("http.response.status_code", resp.StatusCode))
-	return statusErr
-}
-
-type pushBody struct {
-	RequestID   string            `json:"request_id"`
-	RecipientID string            `json:"recipient_id"`
-	Kind        string            `json:"kind"`
-	Data        map[string]string `json:"data"`
+	return &CallError{Code: code, err: err}
 }
