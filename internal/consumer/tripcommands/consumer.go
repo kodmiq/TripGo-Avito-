@@ -93,7 +93,9 @@ func (c *Consumer) run(ctx context.Context) {
 		}
 		if err != nil {
 			c.log.ErrorContext(ctx, "poll commands", "err", err)
-			c.wait(ctx)
+			if !c.wait(ctx) {
+				return
+			}
 			c.reader.AllowRebalance()
 			continue
 		}
@@ -117,6 +119,7 @@ func (c *Consumer) dispatch(ctx context.Context, batches []kafka.Batch) {
 func (c *Consumer) partition(ctx context.Context, messages []kafka.Message) {
 	for _, msg := range messages {
 		if ctx.Err() != nil {
+			c.reader.Rewind(msg)
 			return
 		}
 		if !c.one(ctx, msg) {
@@ -139,10 +142,12 @@ func (c *Consumer) one(ctx context.Context, msg kafka.Message) bool {
 	case resultOK, resultDuplicate:
 		c.metrics.Consumed(workCtx, result.Kind)
 	default:
-		if err := c.dlq.Publish(workCtx, msg, result.Reason, result.Err, c.now()); err != nil {
+		if err := c.retry(ctx, "dlq publish failed", msg, func() error {
+			return c.dlq.Publish(workCtx, msg, result.Reason, result.Err, c.now())
+		}); err != nil {
 			span.RecordError(err)
 			span.SetStatus(codes.Error, "dead letter")
-			c.log.ErrorContext(workCtx, "dlq publish failed", "err", err, "partition", msg.Partition, "offset", msg.Offset)
+			c.reader.Rewind(msg)
 			return false
 		}
 		c.metrics.Consumed(workCtx, resultDLQ)
@@ -153,21 +158,38 @@ func (c *Consumer) one(ctx context.Context, msg kafka.Message) bool {
 			"offset", msg.Offset,
 		)
 	}
-	if err := c.reader.Commit(workCtx, msg); err != nil {
+	if err := c.retry(ctx, "commit command offset", msg, func() error {
+		return c.reader.Commit(workCtx, msg)
+	}); err != nil {
 		span.RecordError(err)
 		span.SetStatus(codes.Error, "commit")
-		c.log.ErrorContext(workCtx, "commit command offset", "err", err, "partition", msg.Partition, "offset", msg.Offset)
+		c.reader.Rewind(msg)
 		return false
 	}
 	return true
 }
 
-func (c *Consumer) wait(ctx context.Context) {
+func (c *Consumer) retry(ctx context.Context, what string, msg kafka.Message, op func() error) error {
+	for {
+		err := op()
+		if err == nil {
+			return nil
+		}
+		c.log.ErrorContext(ctx, what, "err", err, "partition", msg.Partition, "offset", msg.Offset)
+		if ctx.Err() != nil || !c.wait(ctx) {
+			return err
+		}
+	}
+}
+
+func (c *Consumer) wait(ctx context.Context) bool {
 	timer := time.NewTimer(c.pause)
 	defer timer.Stop()
 	select {
 	case <-ctx.Done():
+		return false
 	case <-timer.C:
+		return true
 	}
 }
 

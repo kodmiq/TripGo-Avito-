@@ -29,6 +29,7 @@ type (
 	reader interface {
 		Poll(ctx context.Context) ([]kafka.Batch, error)
 		Commit(ctx context.Context, msg kafka.Message) error
+		Rewind(msg kafka.Message)
 		AllowRebalance()
 	}
 

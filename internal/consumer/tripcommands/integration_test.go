@@ -214,20 +214,21 @@ func waitForDLQ(t *testing.T, broker, topic string) {
 	if fetches.Empty() || fetches.Err() != nil {
 		t.Fatalf("dlq fetch: %v empty=%v", fetches.Err(), fetches.Empty())
 	}
-	var found bool
+	want := []string{"dlq.reason", "dlq.error", "dlq.original_topic", "dlq.original_partition", "dlq.original_offset", "dlq.occurred_at"}
 	fetches.EachRecord(func(rec *kgo.Record) {
+		got := map[string]string{}
 		for _, header := range rec.Headers {
-			if header.Key == "dlq.reason" && len(header.Value) > 0 {
-				found = true
-			}
-			if header.Key == "dlq.original_topic" && string(header.Value) != "trip.commands.v1" {
-				t.Errorf("original topic = %s", header.Value)
+			got[header.Key] = string(header.Value)
+		}
+		for _, key := range want {
+			if got[key] == "" {
+				t.Errorf("missing %s in %v", key, got)
 			}
 		}
+		if got["dlq.original_topic"] != "trip.commands.v1" {
+			t.Errorf("original topic = %s", got["dlq.original_topic"])
+		}
 	})
-	if !found {
-		t.Fatal("dlq record has no dlq.reason")
-	}
 }
 
 func countTrips(t *testing.T, ctx context.Context, pool *pgxpool.Pool, driverID uuid.UUID) int {

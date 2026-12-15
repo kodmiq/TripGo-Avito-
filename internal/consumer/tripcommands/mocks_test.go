@@ -217,6 +217,18 @@ func (mr *MockreaderMockRecorder) Poll(ctx any) *gomock.Call {
 	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "Poll", reflect.TypeOf((*Mockreader)(nil).Poll), ctx)
 }
 
+// Rewind mocks base method.
+func (m *Mockreader) Rewind(msg kafka.Message) {
+	m.ctrl.T.Helper()
+	m.ctrl.Call(m, "Rewind", msg)
+}
+
+// Rewind indicates an expected call of Rewind.
+func (mr *MockreaderMockRecorder) Rewind(msg any) *gomock.Call {
+	mr.mock.ctrl.T.Helper()
+	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "Rewind", reflect.TypeOf((*Mockreader)(nil).Rewind), msg)
+}
+
 // MockdeadLetter is a mock of deadLetter interface.
 type MockdeadLetter struct {
 	ctrl     *gomock.Controller

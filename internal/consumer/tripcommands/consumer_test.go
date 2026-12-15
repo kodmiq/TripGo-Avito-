@@ -2,6 +2,7 @@ package tripcommands_test
 
 import (
 	"context"
+	"errors"
 	"log/slog"
 	"sync"
 	"testing"
@@ -19,6 +20,7 @@ type scriptReader struct {
 	mu       sync.Mutex
 	batches  [][]kafka.Batch
 	commits  []kafka.Message
+	rewinds  []kafka.Message
 	progress chan struct{}
 	onCommit func(kafka.Message)
 }
@@ -50,6 +52,12 @@ func (r *scriptReader) Commit(_ context.Context, msg kafka.Message) error {
 	return nil
 }
 
+func (r *scriptReader) Rewind(msg kafka.Message) {
+	r.mu.Lock()
+	r.rewinds = append(r.rewinds, msg)
+	r.mu.Unlock()
+}
+
 func (r *scriptReader) AllowRebalance() {}
 
 func (r *scriptReader) committed() int {
@@ -58,16 +66,33 @@ func (r *scriptReader) committed() int {
 	return len(r.commits)
 }
 
+func (r *scriptReader) rewound() []kafka.Message {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	out := make([]kafka.Message, len(r.rewinds))
+	copy(out, r.rewinds)
+	return out
+}
+
 type scriptDLQ struct {
-	mu   sync.Mutex
-	msgs []kafka.Message
-	meta []string
-	err  error
+	mu       sync.Mutex
+	msgs     []kafka.Message
+	meta     []string
+	err      error
+	failures int
+	calls    int
 }
 
 func (d *scriptDLQ) Publish(_ context.Context, msg kafka.Message, reason string, cause error, _ time.Time) error {
+	d.mu.Lock()
+	d.calls++
+	call := d.calls
+	d.mu.Unlock()
 	if d.err != nil {
 		return d.err
+	}
+	if call <= d.failures {
+		return errors.New("dlq down")
 	}
 	d.mu.Lock()
 	defer d.mu.Unlock()
@@ -149,5 +174,28 @@ func TestConsumerStopsAfterCurrentMessage(t *testing.T) {
 	}
 	if reader.committed() != 1 {
 		t.Fatalf("commits = %d", reader.committed())
+	}
+	rewound := reader.rewound()
+	if len(rewound) != 1 || rewound[0].Offset != 2 {
+		t.Fatalf("rewind = %+v", rewound)
+	}
+}
+
+func TestConsumerRetriesDLQUntilItAcceptsTheRecord(t *testing.T) {
+	reader := &scriptReader{
+		batches: [][]kafka.Batch{{
+			{Messages: []kafka.Message{{Topic: "trip.commands.v1", Partition: 2, Offset: 8, Value: []byte("{")}}},
+		}},
+		progress: make(chan struct{}, 1),
+	}
+	dlq := &scriptDLQ{failures: 1}
+	consumer := tripcommands.New(tripcommands.Config{Pause: time.Millisecond}, reader, dlq, tripcommands.NewHandler(nil, nil, nil), &countMetrics{}, slog.New(slog.DiscardHandler), nil)
+	consumer.Start(context.Background())
+	<-reader.progress
+	if err := consumer.Shutdown(context.Background()); err != nil {
+		t.Fatalf("Shutdown() = %v", err)
+	}
+	if dlq.calls != 2 || len(dlq.msgs) != 1 || reader.committed() != 1 || len(reader.rewound()) != 0 {
+		t.Fatalf("calls=%d msgs=%d commits=%d rewinds=%d", dlq.calls, len(dlq.msgs), reader.committed(), len(reader.rewound()))
 	}
 }

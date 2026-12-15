@@ -17,12 +17,13 @@ type Header struct {
 }
 
 type Message struct {
-	Topic     string
-	Partition int32
-	Offset    int64
-	Key       []byte
-	Value     []byte
-	Headers   []Header
+	Topic       string
+	Partition   int32
+	Offset      int64
+	LeaderEpoch int32
+	Key         []byte
+	Value       []byte
+	Headers     []Header
 }
 
 type Batch struct {
@@ -37,8 +38,13 @@ type GroupConfig struct {
 	Timeout  time.Duration
 }
 
+type recordProducer interface {
+	ProduceSync(ctx context.Context, rs ...*kgo.Record) kgo.ProduceResults
+}
+
 type Group struct {
 	cl       *kgo.Client
+	produce  recordProducer
 	dlqTopic string
 	group    string
 	timeout  time.Duration
@@ -65,6 +71,7 @@ func DialGroup(cfg GroupConfig, log *slog.Logger) (*Group, error) {
 	}
 	return &Group{
 		cl:       client,
+		produce:  client,
 		dlqTopic: cfg.DLQTopic,
 		group:    cfg.Group,
 		timeout:  cfg.Timeout,
@@ -103,7 +110,12 @@ func (g *Group) Poll(ctx context.Context) ([]Batch, error) {
 func (g *Group) Commit(ctx context.Context, msg Message) error {
 	ctx, cancel := context.WithTimeout(ctx, g.timeout)
 	defer cancel()
-	err := g.cl.CommitRecords(ctx, &kgo.Record{Topic: msg.Topic, Partition: msg.Partition, Offset: msg.Offset})
+	err := g.cl.CommitRecords(ctx, &kgo.Record{
+		Topic:       msg.Topic,
+		Partition:   msg.Partition,
+		Offset:      msg.Offset,
+		LeaderEpoch: msg.LeaderEpoch,
+	})
 	if err != nil {
 		return fmt.Errorf("commit command offset: %w", err)
 	}
@@ -132,7 +144,7 @@ func (g *Group) Publish(ctx context.Context, msg Message, reason string, cause e
 		kgo.RecordHeader{Key: "dlq.original_offset", Value: []byte(strconv.FormatInt(msg.Offset, 10))},
 		kgo.RecordHeader{Key: "dlq.occurred_at", Value: []byte(at.UTC().Format(time.RFC3339Nano))},
 	)
-	err := g.cl.ProduceSync(ctx, &kgo.Record{
+	err := g.produce.ProduceSync(ctx, &kgo.Record{
 		Topic:   g.dlqTopic,
 		Key:     msg.Key,
 		Value:   msg.Value,
@@ -144,20 +156,28 @@ func (g *Group) Publish(ctx context.Context, msg Message, reason string, cause e
 	return nil
 }
 
-func (g *Group) Lag(ctx context.Context) int64 {
+func (g *Group) Rewind(msg Message) {
+	g.cl.SetOffsets(map[string]map[int32]kgo.EpochOffset{
+		msg.Topic: {
+			msg.Partition: {Epoch: msg.LeaderEpoch, Offset: msg.Offset},
+		},
+	})
+}
+
+func (g *Group) Lag(ctx context.Context) (int64, bool) {
 	ctx, cancel := context.WithTimeout(ctx, g.timeout)
 	defer cancel()
 	lags, err := kadm.NewClient(g.cl).Lag(ctx, g.group)
 	if err != nil {
 		g.log.WarnContext(ctx, "consumer lag", "err", err)
-		return 0
+		return 0, false
 	}
 	described, ok := lags[g.group]
 	if !ok || described.Error() != nil {
 		if ok && described.Error() != nil {
 			g.log.WarnContext(ctx, "consumer lag", "err", described.Error())
 		}
-		return 0
+		return 0, false
 	}
 	var total int64
 	for _, partitions := range described.Lag {
@@ -167,7 +187,7 @@ func (g *Group) Lag(ctx context.Context) int64 {
 			}
 		}
 	}
-	return total
+	return total, true
 }
 
 func messageFrom(rec *kgo.Record) Message {
@@ -176,11 +196,12 @@ func messageFrom(rec *kgo.Record) Message {
 		headers = append(headers, Header{Key: header.Key, Value: header.Value})
 	}
 	return Message{
-		Topic:     rec.Topic,
-		Partition: rec.Partition,
-		Offset:    rec.Offset,
-		Key:       rec.Key,
-		Value:     rec.Value,
-		Headers:   headers,
+		Topic:       rec.Topic,
+		Partition:   rec.Partition,
+		Offset:      rec.Offset,
+		LeaderEpoch: rec.LeaderEpoch,
+		Key:         rec.Key,
+		Value:       rec.Value,
+		Headers:     headers,
 	}
 }

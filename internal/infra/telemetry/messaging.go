@@ -60,7 +60,7 @@ func (m Messaging) PublishDuration(ctx context.Context, topic string, duration t
 	))
 }
 
-func WatchConsumerLag(meter metric.Meter, log *slog.Logger, lag func(context.Context) int64) error {
+func WatchConsumerLag(meter metric.Meter, log *slog.Logger, lag func(context.Context) (int64, bool)) error {
 	gauge, err := meter.Int64ObservableGauge(
 		"tripgo.consumer.lag",
 		metric.WithUnit("{message}"),
@@ -70,7 +70,11 @@ func WatchConsumerLag(meter metric.Meter, log *slog.Logger, lag func(context.Con
 		return err
 	}
 	_, err = meter.RegisterCallback(func(ctx context.Context, observer metric.Observer) error {
-		observer.ObserveInt64(gauge, lag(ctx))
+		value, ok := lag(ctx)
+		if !ok {
+			return nil
+		}
+		observer.ObserveInt64(gauge, value)
 		return nil
 	}, gauge)
 	if err != nil {
