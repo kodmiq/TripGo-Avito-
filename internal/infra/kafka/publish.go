@@ -127,7 +127,7 @@ func (p *Publisher) PublishCompleted(ctx context.Context, trip model.Trip) error
 		headers = append(headers, kgo.RecordHeader{Key: key, Value: []byte(value)})
 	}
 
-	callCtx, cancel := context.WithTimeout(ctx, p.timeout)
+	callCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), p.timeout)
 	defer cancel()
 	started := time.Now()
 	err = p.client.ProduceSync(callCtx, &kgo.Record{
@@ -154,30 +154,6 @@ func (p *Publisher) fail(ctx context.Context, span trace.Span, trip model.Trip, 
 	p.metrics.Published(ctx, eventTypeCompleted, "error")
 	p.log.ErrorContext(ctx, "trip completed event was not published", "trip_id", trip.ID.String(), "err", err)
 	return err
-}
-
-type Finisher struct {
-	next    tripFinisher
-	publish func(context.Context, model.Trip) error
-}
-
-type tripFinisher interface {
-	Finish(ctx context.Context, id uuid.UUID) (model.Trip, error)
-}
-
-func FinishWithEvent(next tripFinisher, publish func(context.Context, model.Trip) error) Finisher {
-	return Finisher{next: next, publish: publish}
-}
-
-func (f Finisher) Finish(ctx context.Context, id uuid.UUID) (model.Trip, error) {
-	trip, err := f.next.Finish(ctx, id)
-	if err != nil {
-		return model.Trip{}, err
-	}
-	if err := f.publish(ctx, trip); err != nil {
-		return trip, nil
-	}
-	return trip, nil
 }
 
 type completedEvent struct {

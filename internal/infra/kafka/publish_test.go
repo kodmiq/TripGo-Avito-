@@ -100,21 +100,12 @@ func TestPublishCompletedRecord(t *testing.T) {
 	}
 }
 
-func TestPublishCompletedErrorDoesNotFailFinish(t *testing.T) {
+func TestPublishCompletedErrorIsRecorded(t *testing.T) {
 	writer := &fakeWriter{err: errors.New("broker down")}
 	metrics := &metricSpy{}
 	publisher := newPublisher(writer, "trip.events.v1", time.Second, nil, metrics, slog.New(slog.DiscardHandler), func() {})
-	id := uuid.New()
-	finisher := FinishWithEvent(okFinish{trip: model.Trip{ID: id, Status: "completed"}}, publisher.PublishCompleted)
-	trip, err := finisher.Finish(context.Background(), id)
-	if err != nil || trip.ID != id {
-		t.Fatalf("Finish() = %+v, %v", trip, err)
-	}
-	if metrics.result != "error" {
-		t.Fatalf("metrics = %+v", metrics)
+	err := publisher.PublishCompleted(context.Background(), model.Trip{ID: uuid.New()})
+	if err == nil || metrics.result != "error" {
+		t.Fatalf("PublishCompleted() = %v, metrics = %+v", err, metrics)
 	}
 }
-
-type okFinish struct{ trip model.Trip }
-
-func (f okFinish) Finish(context.Context, uuid.UUID) (model.Trip, error) { return f.trip, nil }

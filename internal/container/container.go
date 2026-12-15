@@ -10,6 +10,7 @@ import (
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5/pgxpool"
 
+	"github.com/kodmiq/TripGo-Avito-/internal/completed"
 	"github.com/kodmiq/TripGo-Avito-/internal/config"
 	"github.com/kodmiq/TripGo-Avito-/internal/consumer/tripcommands"
 	"github.com/kodmiq/TripGo-Avito-/internal/gateway/push"
@@ -192,7 +193,7 @@ func wire(cfg config.Config, tel telemetry.Providers, pool *pgxpool.Pool) (*App,
 	}
 	createTrip := createuc.New(tx, trips, history, keys, cfg.IdempotencyTTL, clock, systemIDs{}, log, tel.Trips)
 	getTrip := getuc.New(trips)
-	finishTrip := live.NotifyFinished(kafka.FinishWithEvent(
+	finishTrip := live.NotifyFinished(completed.AfterFinish(
 		finishuc.New(tx, trips, history, clock, log, tel.Trips),
 		publisher.PublishCompleted,
 	), feed)
